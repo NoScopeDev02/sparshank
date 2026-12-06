@@ -15,6 +15,7 @@
 
 from flask import Flask, render_template, request, jsonify, session
 from flask_cors import CORS
+import hmac
 import json
 import tempfile
 import threading
@@ -23,6 +24,13 @@ import os
 import re
 import sys
 import ctypes
+
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, 'reconfigure'):
+        try:
+            _stream.reconfigure(encoding='utf-8', errors='replace')
+        except Exception:
+            pass
 
 try:
     import comtypes.client
@@ -41,7 +49,32 @@ app = Flask(__name__, template_folder=os.path.join(BASE_DIR, 'templates'))
 app.secret_key = os.environ.get('SECRET_KEY', 'sparshank-accessible-braille-exam-secret-key')
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 app.config['SESSION_COOKIE_HTTPONLY'] = True
+app.config['SESSION_COOKIE_SECURE'] = bool(os.environ.get('VERCEL'))
+app.config['MAX_CONTENT_LENGTH'] = 64 * 1024
 CORS(app, supports_credentials=True)
+
+@app.after_request
+def add_security_headers(response):
+    response.headers.setdefault('X-Content-Type-Options', 'nosniff')
+    response.headers.setdefault('X-Frame-Options', 'DENY')
+    response.headers.setdefault('Referrer-Policy', 'strict-origin-when-cross-origin')
+    return response
+
+@app.errorhandler(404)
+def handle_404(err):
+    if request.path.startswith('/api/'):
+        return jsonify({'status': 'error', 'message': 'Endpoint not found.'}), 404
+    return err
+
+@app.errorhandler(405)
+def handle_405(err):
+    if request.path.startswith('/api/'):
+        return jsonify({'status': 'error', 'message': 'Method not allowed.'}), 405
+    return err
+
+@app.errorhandler(413)
+def handle_413(err):
+    return jsonify({'status': 'error', 'message': 'Request payload too large.'}), 413
 
 PUNCTUATION_NAMES = {
     ',': 'comma',
@@ -186,7 +219,9 @@ class SpeechEngine:
                     drained = len(self.msg_queue.queue)
                     self.msg_queue.queue.clear()
                     self.msg_queue.unfinished_tasks = max(0, self.msg_queue.unfinished_tasks - drained)
-            self.msg_queue.put((self._generation, str(text)))
+                    if self.msg_queue.unfinished_tasks == 0:
+                        self.msg_queue.all_tasks_done.notify_all()
+            self.msg_queue.put((self._generation, str(text)[:1000]))
 
 audio = SpeechEngine(enabled=not IS_SERVERLESS)
 
@@ -229,19 +264,24 @@ DEMO_USERS = {
     },
 }
 
+MAX_QUESTIONS = 25
+MAX_QUESTION_LEN = 240
+MAX_ANSWER_LEN = 500
+MAX_ACCEPTED_VARIANTS = 10
+
 def normalize_exam_items(raw_items):
     if not isinstance(raw_items, list):
         return []
     cleaned = []
-    for item in raw_items[:25]:
+    for item in raw_items[:MAX_QUESTIONS]:
         if not isinstance(item, dict):
             continue
-        q_text = str(item.get('question', '')).strip()
+        q_text = str(item.get('question', '')).strip()[:MAX_QUESTION_LEN]
         raw_ans = item.get('answers', [])
         if isinstance(raw_ans, str):
-            ans_list = [a.strip() for a in raw_ans.split(',') if a.strip()]
+            ans_list = [a.strip()[:80] for a in raw_ans.split(',') if a.strip()][:MAX_ACCEPTED_VARIANTS]
         elif isinstance(raw_ans, list):
-            ans_list = [str(a).strip() for a in raw_ans if str(a).strip()]
+            ans_list = [str(a).strip()[:80] for a in raw_ans if str(a).strip()][:MAX_ACCEPTED_VARIANTS]
         else:
             ans_list = []
         if q_text and ans_list:
@@ -329,7 +369,11 @@ def auth_login():
     password = str(data.get('password', ''))
 
     account = DEMO_USERS.get(username)
-    if not account or account['role'] != role or account['password'] != password:
+    if (
+        not account
+        or account['role'] != role
+        or not hmac.compare_digest(account['password'], password)
+    ):
         return jsonify({
             'status': 'error',
             'message': 'Invalid username, password, or selected role.'
@@ -438,8 +482,10 @@ def init_exam():
 
 @app.route('/api/speak', methods=['POST'])
 def speak_text():
+    if not current_user():
+        return jsonify({'status': 'unauthorized'}), 401
     data = request.get_json(silent=True) or {}
-    text = data.get('text', '')
+    text = str(data.get('text', '')).strip()[:1000]
     interrupt = bool(data.get('interrupt', False))
     audio.speak(text, interrupt=interrupt)
     return jsonify({
@@ -604,7 +650,7 @@ def next_question():
         return finish_exam(state, exam_items)
 
     data = request.get_json(silent=True) or {}
-    answer = str(data.get('answer', '')).strip()
+    answer = str(data.get('answer', '')).strip()[:MAX_ANSWER_LEN]
     curr = state['current_question']
     
     # Save answer in Python's session state (even if blank)
@@ -827,7 +873,7 @@ def submit_exam():
         if 'answer' in data:
             curr = state['current_question']
             if 0 <= curr < len(exam_items):
-                state['answers'][curr] = str(data.get('answer', '')).strip()
+                state['answers'][curr] = str(data.get('answer', '')).strip()[:MAX_ANSWER_LEN]
         state['braille_buffer'] = []
         return finish_exam(state, exam_items, "Time is up. ")
     return finish_exam(state, exam_items)
@@ -847,7 +893,7 @@ def finish_exam(state, exam_items, prefix_msg=""):
         answers_map[str(i)] = ans
         accepted = item.get('answers', [])
         is_correct = any(
-            bool(re.search(r'\b' + re.escape(exp.lower()) + r'\b', ans.lower()))
+            bool(re.search(r'(?<!\w)' + re.escape(exp.lower()) + r'(?!\w)', ans.lower()))
             for exp in accepted if exp
         )
         if is_correct:
@@ -878,8 +924,10 @@ def finish_exam(state, exam_items, prefix_msg=""):
 
 @app.route('/api/answer/read', methods=['POST'])
 def read_answer():
+    if not current_user():
+        return jsonify({'status': 'unauthorized'}), 401
     data = request.get_json(silent=True) or {}
-    answer = str(data.get('answer', '')).strip()
+    answer = str(data.get('answer', '')).strip()[:MAX_ANSWER_LEN]
     
     if answer:
         speech = f"Your answer is: {answer}"

@@ -1324,11 +1324,11 @@
                 <div class="author-row">
                     <div class="form-group">
                         <label class="form-label" for="newQuestionInput">Question Prompt</label>
-                        <input id="newQuestionInput" class="text-input" type="text" placeholder="e.g. What is the capital of France?" required>
+                        <input id="newQuestionInput" class="text-input" type="text" maxlength="240" placeholder="e.g. What is the capital of France?" required>
                     </div>
                     <div class="form-group">
                         <label class="form-label" for="newAnswersInput">Accepted Answers (comma-separated)</label>
-                        <input id="newAnswersInput" class="text-input" type="text" placeholder="e.g. paris, city of light" required>
+                        <input id="newAnswersInput" class="text-input" type="text" maxlength="300" placeholder="e.g. paris, city of light" required>
                     </div>
                 </div>
                 <div class="author-footer">
@@ -1362,6 +1362,7 @@
                         <textarea
                             id="answerInput"
                             class="answer-input"
+                            maxlength="500"
                             placeholder="Press Braille dot keys then Enter..."
                             autofocus
                         ></textarea>
@@ -1470,7 +1471,21 @@
                 options.body = JSON.stringify(payload);
             }
             const response = await fetch(`${API_BASE}${path}`, options);
-            const data = await response.json();
+            const rawText = await response.text();
+            let data = {};
+            try {
+                data = rawText ? JSON.parse(rawText) : {};
+            } catch {
+                data = {status: 'error', message: 'Unexpected server response.'};
+            }
+            if (response.status === 401 && path !== '/api/auth/login' && path !== '/api/auth/me' && activeView !== 'landing') {
+                currentUser = null;
+                if (timerInterval) clearInterval(timerInterval);
+                showView('landing');
+                const errEl = document.getElementById('loginError');
+                errEl.textContent = 'Session expired. Please sign in again.';
+                errEl.classList.remove('hidden');
+            }
             return {ok: response.ok, status: response.status, data};
         }
 
@@ -1507,6 +1522,7 @@
                     }
                 };
                 window.speechSynthesis.speak(utterance);
+                window.speechSynthesis.resume();
             } catch (err) {
                 if (!userHasInteracted) {
                     pendingGestureSpeech = data.speech;
@@ -1521,6 +1537,7 @@
             pendingGestureSpeech = null;
             window.speechSynthesis.cancel();
             window.speechSynthesis.speak(new SpeechSynthesisUtterance(text));
+            window.speechSynthesis.resume();
         }
 
         function showView(view) {
@@ -2280,7 +2297,11 @@
 
                 const a = document.createElement('div');
                 a.className = 'breakdown-a';
-                a.textContent = item.answer ? `Answer: ${item.answer}` : 'Answer: (skipped)';
+                const ansText = item.answer ? `Answer: ${item.answer}` : 'Answer: (skipped)';
+                const expectedHint = !item.is_correct && Array.isArray(item.accepted_answers) && item.accepted_answers.length
+                    ? ` · Accepted: ${item.accepted_answers.join(', ')}`
+                    : '';
+                a.textContent = ansText + expectedHint;
 
                 left.appendChild(q);
                 left.appendChild(a);
