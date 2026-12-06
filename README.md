@@ -19,10 +19,22 @@
   - Spoken feedback when advancing (`+`), going back (`-`, including reading any saved answer), repeating the question (`*`), or reading back your typed answer (`5` in Braille mode, `Enter` in Numeric mode).
   - **Review Mode:** Automatically collects any skipped/unanswered questions at the end of the pass and walks the student through only those questions while preserving previously saved answers.
   - **5-Minute Exam Timer:** Speaks a 1-minute warning at `01:00` and auto-submits the current answer when time expires.
+- **Landing Portal & Role-Based Login**
+  - Clean landing page with **Student Login** and **Teacher Login** tabs plus one-click demo credential fill.
+  - **Teacher Question Studio:** Add custom questions with multiple comma-separated accepted answers (e.g., `10, ten` or `delhi, new delhi`), remove questions, or reset to defaults.
 - **Minimalist High-Contrast UI**
   - Live 2×3 Braille cell visualizer showing active dots (`1–6`), dot array, and decoded character preview.
-  - Numbered question stepper (`1–5`) showing current, answered, and remaining questions.
+  - Numbered question stepper showing current, answered, and remaining questions.
   - End-of-exam summary screen with total score, grade (`Excellent`, `Good`, `Needs improvement`), and a question-by-question answer breakdown.
+
+---
+
+## Demo Credentials
+
+| Role | Username | Password | Access |
+| :--- | :--- | :--- | :--- |
+| **Student** | `student` | `sparshank123` | Braille & Numeric exam interface |
+| **Teacher** | `teacher` | `sparshank123` | Teacher Question Studio (create/remove questions & accepted answers) |
 
 ---
 
@@ -139,7 +151,12 @@ On Vercel (serverless Linux), `backend.py` automatically skips the desktop `Spee
 
 | Endpoint | Method | Purpose |
 | :--- | :--- | :--- |
-| `/` | `GET` | Serves the Sparshank exam interface |
+| `/` | `GET` | Serves Sparshank landing, teacher studio, and student exam UI |
+| `/api/auth/me` | `GET` | Returns current signed-in user session |
+| `/api/auth/login` | `POST` | Authenticates `student` or `teacher` demo account |
+| `/api/auth/logout` | `POST` | Clears current user & exam session |
+| `/api/teacher/questions` | `GET` / `POST` | Lists or saves custom exam questions & accepted answers (teacher only) |
+| `/api/teacher/reset` | `POST` | Restores default 5 demo questions (teacher only) |
 | `/api/init` | `POST` | Resets exam state and speaks welcome + Question 1 |
 | `/api/braille/add_dot` | `POST` | Adds dot `1–6` to buffer and returns live character preview |
 | `/api/braille/process` | `POST` | Converts buffered dots via `BRAILLE_MAP`, speaks character, clears buffer |

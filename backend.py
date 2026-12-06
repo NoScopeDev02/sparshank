@@ -15,6 +15,8 @@
 
 from flask import Flask, render_template, request, jsonify, session
 from flask_cors import CORS
+import json
+import tempfile
 import threading
 import queue
 import os
@@ -199,20 +201,94 @@ BRAILLE_MAP = {
     (2,): ',', (2, 5, 6): '.', (2, 3, 5): '!', (2, 3, 6): '?'
 }
 
-QUESTIONS = [
-    "Question 1. What is 5 plus 5?",
-    "Question 2. What is the capital of India?",
-    "Question 3. How many legs does a spider have?",
-    "Question 4. Type the year we are in.",
-    "Question 5. What is the color of the sky?"
+DEFAULT_EXAM = [
+    {"question": "What is 5 plus 5?", "answers": ["10", "ten"]},
+    {"question": "What is the capital of India?", "answers": ["delhi", "new delhi"]},
+    {"question": "How many legs does a spider have?", "answers": ["8", "eight"]},
+    {"question": "Type the year we are in.", "answers": ["2026"]},
+    {"question": "What is the color of the sky?", "answers": ["blue"]},
 ]
 
-CORRECT_ANSWERS = ["10", "delhi", "8", "2026", "blue"]
+EXAM_DATA_FILE = (
+    os.path.join(tempfile.gettempdir(), 'sparshank_exam.json')
+    if IS_SERVERLESS
+    else os.path.join(BASE_DIR, 'exam_data.json')
+)
+_MEMORY_EXAM_STORE = None
 
-def new_exam_state():
+DEMO_USERS = {
+    'student': {
+        'password': os.environ.get('STUDENT_DEMO_PASSWORD', 'sparshank123'),
+        'role': 'student',
+        'name': 'Demo Student',
+    },
+    'teacher': {
+        'password': os.environ.get('TEACHER_DEMO_PASSWORD', 'sparshank123'),
+        'role': 'teacher',
+        'name': 'Teacher Admin',
+    },
+}
+
+def normalize_exam_items(raw_items):
+    if not isinstance(raw_items, list):
+        return []
+    cleaned = []
+    for item in raw_items[:25]:
+        if not isinstance(item, dict):
+            continue
+        q_text = str(item.get('question', '')).strip()
+        raw_ans = item.get('answers', [])
+        if isinstance(raw_ans, str):
+            ans_list = [a.strip() for a in raw_ans.split(',') if a.strip()]
+        elif isinstance(raw_ans, list):
+            ans_list = [str(a).strip() for a in raw_ans if str(a).strip()]
+        else:
+            ans_list = []
+        if q_text and ans_list:
+            cleaned.append({'question': q_text, 'answers': ans_list})
+    return cleaned
+
+def load_saved_exam():
+    if isinstance(_MEMORY_EXAM_STORE, list) and _MEMORY_EXAM_STORE:
+        return [dict(item, answers=list(item['answers'])) for item in _MEMORY_EXAM_STORE]
+    if os.path.exists(EXAM_DATA_FILE):
+        try:
+            with open(EXAM_DATA_FILE, 'r', encoding='utf-8') as f:
+                loaded = normalize_exam_items(json.load(f))
+                if loaded:
+                    return loaded
+        except Exception:
+            pass
+    return [dict(item, answers=list(item['answers'])) for item in DEFAULT_EXAM]
+
+def save_exam_to_store(items):
+    global _MEMORY_EXAM_STORE
+    _MEMORY_EXAM_STORE = [dict(item, answers=list(item['answers'])) for item in items]
+    try:
+        with open(EXAM_DATA_FILE, 'w', encoding='utf-8') as f:
+            json.dump(items, f, indent=2)
+    except OSError:
+        pass
+
+def get_active_exam():
+    custom = session.get('exam_questions')
+    if isinstance(custom, list) and custom:
+        return custom
+    return load_saved_exam()
+
+def format_question_text(idx, raw_q):
+    if re.match(r'^question\s+\d+[\.\:\-]', raw_q.strip(), re.IGNORECASE):
+        return raw_q.strip()
+    return f"Question {idx + 1}. {raw_q.strip()}"
+
+def current_user():
+    user = session.get('user')
+    return user if isinstance(user, dict) and user.get('role') in ('student', 'teacher') else None
+
+def new_exam_state(num_questions):
     return {
         'current_question': 0,
-        'answers': [''] * len(QUESTIONS),
+        'answers': [''] * num_questions,
         'braille_buffer': [],
         'input_mode': 'BRAILLE',
         'review_mode': False,
@@ -222,11 +298,12 @@ def new_exam_state():
     }
 
 def get_exam_state():
+    exam_items = get_active_exam()
     state = session.get('exam_state')
-    if not isinstance(state, dict) or 'answers' not in state or len(state['answers']) != len(QUESTIONS):
-        state = new_exam_state()
+    if not isinstance(state, dict) or 'answers' not in state or len(state['answers']) != len(exam_items):
+        state = new_exam_state(len(exam_items))
         session['exam_state'] = state
-    return state
+    return state, exam_items
 
 def save_exam_state(state):
     session['exam_state'] = state
@@ -239,16 +316,119 @@ def get_answered_indices(state):
 def index():
     return render_template('index.html')
 
-@app.route('/api/init', methods=['POST'])
-def init_exam():
-    state = new_exam_state()
-    save_exam_state(state)
-    speech = f"Welcome to Sparshank Accessible Exam System. {QUESTIONS[0]}"
+# --- AUTHENTICATION ENDPOINTS ---
+@app.route('/api/auth/me', methods=['GET'])
+def auth_me():
+    return jsonify({'user': current_user()})
+
+@app.route('/api/auth/login', methods=['POST'])
+def auth_login():
+    data = request.get_json(silent=True) or {}
+    role = str(data.get('role', '')).strip().lower()
+    username = str(data.get('username', '')).strip().lower()
+    password = str(data.get('password', ''))
+
+    account = DEMO_USERS.get(username)
+    if not account or account['role'] != role or account['password'] != password:
+        return jsonify({
+            'status': 'error',
+            'message': 'Invalid username, password, or selected role.'
+        }), 401
+
+    user = {
+        'username': username,
+        'role': account['role'],
+        'name': account['name'],
+    }
+    session['user'] = user
+    session.pop('exam_state', None)
+    session.pop('exam_questions', None)
+    session.modified = True
+
+    speech = (
+        f"Signed in as {user['name']}. Opening teacher question studio."
+        if role == 'teacher'
+        else f"Signed in as {user['name']}. Starting your Sparshank exam."
+    )
     audio.speak(speech, interrupt=True)
     return jsonify({
-        'question': QUESTIONS[0],
+        'status': 'ok',
+        'user': user,
+        'speech': speech,
+        'tts_backend': audio.available
+    })
+
+@app.route('/api/auth/logout', methods=['POST'])
+def auth_logout():
+    session.pop('user', None)
+    session.pop('exam_state', None)
+    session.pop('exam_questions', None)
+    session.modified = True
+    return jsonify({'status': 'logged_out'})
+
+# --- TEACHER QUESTION AUTHORING ENDPOINTS ---
+@app.route('/api/teacher/questions', methods=['GET'])
+def teacher_get_questions():
+    user = current_user()
+    if not user or user['role'] != 'teacher':
+        return jsonify({'status': 'forbidden', 'message': 'Teacher login required.'}), 403
+    items = load_saved_exam()
+    return jsonify({'questions': items})
+
+@app.route('/api/teacher/questions', methods=['POST'])
+def teacher_save_questions():
+    user = current_user()
+    if not user or user['role'] != 'teacher':
+        return jsonify({'status': 'forbidden', 'message': 'Teacher login required.'}), 403
+
+    data = request.get_json(silent=True) or {}
+    items = normalize_exam_items(data.get('questions', []))
+    if not items:
+        return jsonify({
+            'status': 'error',
+            'message': 'Please keep at least one valid question with at least one answer.'
+        }), 400
+
+    save_exam_to_store(items)
+    return jsonify({
+        'status': 'saved',
+        'questions': items,
+        'count': len(items)
+    })
+
+@app.route('/api/teacher/reset', methods=['POST'])
+def teacher_reset_questions():
+    user = current_user()
+    if not user or user['role'] != 'teacher':
+        return jsonify({'status': 'forbidden', 'message': 'Teacher login required.'}), 403
+    items = [dict(item, answers=list(item['answers'])) for item in DEFAULT_EXAM]
+    save_exam_to_store(items)
+    return jsonify({'status': 'reset', 'questions': items})
+
+@app.route('/api/init', methods=['POST'])
+def init_exam():
+    if not current_user():
+        return jsonify({'status': 'unauthorized', 'message': 'Please log in first.'}), 401
+
+    data = request.get_json(silent=True) or {}
+    provided = normalize_exam_items(data.get('questions')) if 'questions' in data else []
+    exam_items = provided if provided else load_saved_exam()
+
+    if exam_items != DEFAULT_EXAM:
+        session['exam_questions'] = exam_items
+    else:
+        session.pop('exam_questions', None)
+
+    state = new_exam_state(len(exam_items))
+    save_exam_state(state)
+
+    q0 = format_question_text(0, exam_items[0]['question'])
+    speech = f"Welcome to Sparshank Accessible Exam System. {q0}"
+    audio.speak(speech, interrupt=True)
+    return jsonify({
+        'question': q0,
         'question_num': 0,
-        'total_questions': len(QUESTIONS),
+        'total_questions': len(exam_items),
         'existing_answer': '',
         'answered_list': [],
         'review_mode': False,
@@ -270,7 +450,9 @@ def speak_text():
 
 @app.route('/api/braille/add_dot', methods=['POST'])
 def add_braille_dot():
-    state = get_exam_state()
+    if not current_user():
+        return jsonify({'status': 'unauthorized'}), 401
+    state, _ = get_exam_state()
     data = request.get_json(silent=True) or {}
     dot = data.get('dot')
     
@@ -312,7 +494,9 @@ def process_braille():
     
     This conversion ONLY happens in Python, never in JS!
     """
-    state = get_exam_state()
+    if not current_user():
+        return jsonify({'status': 'unauthorized'}), 401
+    state, _ = get_exam_state()
     print(f"🔄 Process Braille request. Buffer: {state['braille_buffer']}")
     
     if not state['braille_buffer']:
@@ -349,7 +533,9 @@ def process_braille():
 
 @app.route('/api/braille/clear', methods=['POST'])
 def clear_braille():
-    state = get_exam_state()
+    if not current_user():
+        return jsonify({'status': 'unauthorized'}), 401
+    state, _ = get_exam_state()
     data = request.get_json(silent=True) or {}
     had_dots = len(state['braille_buffer']) > 0
     state['braille_buffer'] = []
@@ -364,7 +550,9 @@ def clear_braille():
 
 @app.route('/api/mode/toggle', methods=['POST'])
 def toggle_mode():
-    state = get_exam_state()
+    if not current_user():
+        return jsonify({'status': 'unauthorized'}), 401
+    state, _ = get_exam_state()
     state['braille_buffer'] = []
     if state['input_mode'] == 'BRAILLE':
         state['input_mode'] = 'NUMERIC'
@@ -384,11 +572,13 @@ def toggle_mode():
 
 @app.route('/api/question/repeat', methods=['POST'])
 def repeat_question():
-    state = get_exam_state()
+    if not current_user():
+        return jsonify({'status': 'unauthorized'}), 401
+    state, exam_items = get_exam_state()
     q_idx = state['current_question']
     speech = ""
-    if 0 <= q_idx < len(QUESTIONS):
-        speech = QUESTIONS[q_idx]
+    if 0 <= q_idx < len(exam_items):
+        speech = format_question_text(q_idx, exam_items[q_idx]['question'])
         audio.speak(speech, interrupt=True)
     return jsonify({
         'status': 'repeated',
@@ -406,16 +596,19 @@ def next_question():
     3. Moves to next question OR calculates final score
     4. Evaluates answers against correct answers
     """
-    state = get_exam_state()
+    if not current_user():
+        return jsonify({'status': 'unauthorized'}), 401
+    state, exam_items = get_exam_state()
+    total_q = len(exam_items)
     if state['completed']:
-        return finish_exam(state)
+        return finish_exam(state, exam_items)
 
     data = request.get_json(silent=True) or {}
     answer = str(data.get('answer', '')).strip()
     curr = state['current_question']
     
     # Save answer in Python's session state (even if blank)
-    if 0 <= curr < len(QUESTIONS):
+    if 0 <= curr < total_q:
         state['answers'][curr] = answer
     state['braille_buffer'] = []
     
@@ -431,11 +624,13 @@ def next_question():
             next_q = state['unanswered_questions'][state['review_index']]
             state['current_question'] = next_q
             save_exam_state(state)
-            speech = f"{msg}Next unanswered question. {QUESTIONS[next_q]}"
+            q_text = format_question_text(next_q, exam_items[next_q]['question'])
+            speech = f"{msg}Next unanswered question. {q_text}"
             audio.speak(speech, interrupt=True)
             return jsonify({
-                'question': QUESTIONS[next_q],
+                'question': q_text,
                 'question_num': next_q,
+                'total_questions': total_q,
                 'status': 'next',
                 'review_mode': True,
                 'existing_answer': state['answers'][next_q],
@@ -444,13 +639,13 @@ def next_question():
                 'tts_backend': audio.available
             })
         else:
-            return finish_exam(state, msg)
+            return finish_exam(state, exam_items, msg)
     
     # Normal mode: move to next question
     state['current_question'] += 1
     
     # Check if we've gone through all questions
-    if state['current_question'] >= len(QUESTIONS):
+    if state['current_question'] >= total_q:
         # Find unanswered questions
         unanswered = [
             i for i, ans in enumerate(state['answers'])
@@ -465,15 +660,17 @@ def next_question():
             state['current_question'] = unanswered[0]
             save_exam_state(state)
             
+            q_text = format_question_text(unanswered[0], exam_items[unanswered[0]]['question'])
             speech = (
                 f"{msg}You have {len(unanswered)} unanswered questions. "
-                f"Starting review mode. {QUESTIONS[unanswered[0]]}"
+                f"Starting review mode. {q_text}"
             )
             audio.speak(speech, interrupt=True)
             
             return jsonify({
-                'question': QUESTIONS[unanswered[0]],
+                'question': q_text,
                 'question_num': unanswered[0],
+                'total_questions': total_q,
                 'status': 'review',
                 'review_mode': True,
                 'unanswered_count': len(unanswered),
@@ -485,17 +682,19 @@ def next_question():
             })
         else:
             # All questions answered - finish exam
-            return finish_exam(state, msg)
+            return finish_exam(state, exam_items, msg)
     
     # Continue to next question
     next_q = state['current_question']
     save_exam_state(state)
-    speech = f"{msg}{QUESTIONS[next_q]}"
+    q_text = format_question_text(next_q, exam_items[next_q]['question'])
+    speech = f"{msg}{q_text}"
     audio.speak(speech, interrupt=True)
     
     return jsonify({
-        'question': QUESTIONS[next_q],
+        'question': q_text,
         'question_num': next_q,
+        'total_questions': total_q,
         'status': 'next',
         'review_mode': False,
         'existing_answer': state['answers'][next_q],
@@ -507,9 +706,12 @@ def next_question():
 @app.route('/api/question/previous', methods=['POST'])
 def previous_question():
     """Go back to previous question"""
-    state = get_exam_state()
+    if not current_user():
+        return jsonify({'status': 'unauthorized'}), 401
+    state, exam_items = get_exam_state()
+    total_q = len(exam_items)
     if state['completed']:
-        return finish_exam(state)
+        return finish_exam(state, exam_items)
 
     state['braille_buffer'] = []
 
@@ -520,13 +722,15 @@ def previous_question():
             state['current_question'] = q_idx
             save_exam_state(state)
             existing_answer = state['answers'][q_idx]
-            speech = f"Previous question. {QUESTIONS[q_idx]}"
+            q_text = format_question_text(q_idx, exam_items[q_idx]['question'])
+            speech = f"Previous question. {q_text}"
             if existing_answer:
                 speech += f" Your saved answer is: {existing_answer}."
             audio.speak(speech, interrupt=True)
             return jsonify({
-                'question': QUESTIONS[q_idx],
+                'question': q_text,
                 'question_num': q_idx,
+                'total_questions': total_q,
                 'status': 'previous',
                 'review_mode': True,
                 'existing_answer': existing_answer,
@@ -549,14 +753,16 @@ def previous_question():
         q_idx = state['current_question']
         save_exam_state(state)
         existing_answer = state['answers'][q_idx]
-        speech = f"Previous question. {QUESTIONS[q_idx]}"
+        q_text = format_question_text(q_idx, exam_items[q_idx]['question'])
+        speech = f"Previous question. {q_text}"
         if existing_answer:
             speech += f" Your saved answer is: {existing_answer}."
         audio.speak(speech, interrupt=True)
         
         return jsonify({
-            'question': QUESTIONS[q_idx],
+            'question': q_text,
             'question_num': q_idx,
+            'total_questions': total_q,
             'status': 'previous',
             'review_mode': False,
             'existing_answer': existing_answer,
@@ -577,24 +783,29 @@ def previous_question():
 @app.route('/api/question/goto', methods=['POST'])
 def goto_question():
     """Jump to specific question number"""
-    state = get_exam_state()
+    if not current_user():
+        return jsonify({'status': 'unauthorized'}), 401
+    state, exam_items = get_exam_state()
+    total_q = len(exam_items)
     if state['completed']:
-        return finish_exam(state)
+        return finish_exam(state, exam_items)
 
     data = request.get_json(silent=True) or {}
     q_num = data.get('question_num', 0)
     
-    if isinstance(q_num, int) and not isinstance(q_num, bool) and 0 <= q_num < len(QUESTIONS):
+    if isinstance(q_num, int) and not isinstance(q_num, bool) and 0 <= q_num < total_q:
         state['braille_buffer'] = []
         state['current_question'] = q_num
         save_exam_state(state)
         existing_answer = state['answers'][q_num]
-        speech = QUESTIONS[q_num]
+        q_text = format_question_text(q_num, exam_items[q_num]['question'])
+        speech = q_text
         audio.speak(speech, interrupt=True)
         
         return jsonify({
-            'question': QUESTIONS[q_num],
+            'question': q_text,
             'question_num': q_num,
+            'total_questions': total_q,
             'status': 'goto',
             'review_mode': state['review_mode'],
             'existing_answer': existing_answer,
@@ -608,18 +819,20 @@ def goto_question():
 @app.route('/api/exam/finish', methods=['POST'])
 def submit_exam():
     """Save current answer and finish exam (e.g. when timer expires)"""
-    state = get_exam_state()
+    if not current_user():
+        return jsonify({'status': 'unauthorized'}), 401
+    state, exam_items = get_exam_state()
     if not state['completed']:
         data = request.get_json(silent=True) or {}
         if 'answer' in data:
             curr = state['current_question']
-            if 0 <= curr < len(QUESTIONS):
+            if 0 <= curr < len(exam_items):
                 state['answers'][curr] = str(data.get('answer', '')).strip()
         state['braille_buffer'] = []
-        return finish_exam(state, "Time is up. ")
-    return finish_exam(state)
+        return finish_exam(state, exam_items, "Time is up. ")
+    return finish_exam(state, exam_items)
 
-def finish_exam(state, prefix_msg=""):
+def finish_exam(state, exam_items, prefix_msg=""):
     """Calculate score and finish exam"""
     state['completed'] = True
     state['braille_buffer'] = []
@@ -629,22 +842,26 @@ def finish_exam(state, prefix_msg=""):
     score = 0
     results = []
     answers_map = {}
-    for i, question in enumerate(QUESTIONS):
+    for i, item in enumerate(exam_items):
         ans = str(state['answers'][i]).strip()
         answers_map[str(i)] = ans
-        expected = CORRECT_ANSWERS[i].lower() if i < len(CORRECT_ANSWERS) else ''
-        is_correct = bool(expected and re.search(r'\b' + re.escape(expected) + r'\b', ans.lower()))
+        accepted = item.get('answers', [])
+        is_correct = any(
+            bool(re.search(r'\b' + re.escape(exp.lower()) + r'\b', ans.lower()))
+            for exp in accepted if exp
+        )
         if is_correct:
             score += 1
         results.append({
             'question_num': i + 1,
-            'question': question,
+            'question': format_question_text(i, item['question']),
             'answer': ans,
+            'accepted_answers': accepted,
             'is_correct': is_correct
         })
     
-    total = len(QUESTIONS)
-    grade = "Excellent" if score == total else "Good" if score >= (total + 1) // 2 else "Needs improvement"
+    total = len(exam_items)
+    grade = "Excellent" if total > 0 and score == total else "Good" if score >= (total + 1) // 2 else "Needs improvement"
     speech = f"{prefix_msg}Exam completed. Your final score is {score} out of {total}. {grade}. Thank you for using Sparshank."
     audio.speak(speech, interrupt=True)
     
