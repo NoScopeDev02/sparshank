@@ -58,12 +58,10 @@
 
 ```text
 Braille Keyboard/
-├── api/
-│   └── index.py         # Vercel serverless WSGI entrypoint exporting Flask `app`
+├── app.py               # Vercel zero-config Flask entrypoint exporting `app`
 ├── backend.py           # Flask server, Braille decoder, SpeechEngine, signed session exam state & scoring
 ├── templates/
 │   └── index.html       # Minimalist accessible UI, global keyboard handler, Braille cell visualizer, Web Speech fallback
-├── vercel.json          # Vercel routing & template bundle configuration
 ├── requirements.txt     # Python dependencies
 ├── .gitignore
 └── README.md
@@ -124,10 +122,10 @@ http://127.0.0.1:5000
 
 ## Deploy to Vercel
 
-Sparshank includes [vercel.json](vercel.json) and [api/index.py](api/index.py) for zero-config Vercel deployment:
+Sparshank uses Vercel's zero-config Flask detection via [app.py](app.py):
 
 1. Push this repository to GitHub.
-2. Import the repository in [vercel.com/new](https://vercel.com/new).
+2. Import the repository in [vercel.com/new](https://vercel.com/new) (Framework Preset: **Flask** or **Other**).
 3. *(Optional)* Add an environment variable `SECRET_KEY` (any random string) under **Project Settings → Environment Variables**.
 4. Click **Deploy**.
 
