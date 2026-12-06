@@ -860,6 +860,19 @@
             updateBrailleCell([]);
         }
 
+        async function apiPost(path, payload) {
+            const options = {
+                method: 'POST',
+                credentials: API_BASE ? 'include' : 'same-origin',
+                headers: {'Content-Type': 'application/json'}
+            };
+            if (payload !== undefined) {
+                options.body = JSON.stringify(payload);
+            }
+            const response = await fetch(`${API_BASE}${path}`, options);
+            return response.json();
+        }
+
         async function initExam() {
             try {
                 if (timerInterval) {
@@ -873,11 +886,7 @@
                 document.getElementById('resultScreen').classList.remove('active');
                 updateModeUI('BRAILLE');
 
-                const response = await fetch(`${API_BASE}/api/init`, {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'}
-                });
-                const data = await response.json();
+                const data = await apiPost('/api/init');
                 maybeSpeakFallback(data, true);
                 loadQuestion(data);
                 startTimer();
@@ -1095,12 +1104,7 @@
 
         async function addBrailleDot(dot) {
             try {
-                const response = await fetch(`${API_BASE}/api/braille/add_dot`, {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({dot})
-                });
-                const data = await response.json();
+                const data = await apiPost('/api/braille/add_dot', {dot});
                 if (data.dots) {
                     updateBrailleCell(data.dots, data.preview || '');
                 }
@@ -1111,11 +1115,7 @@
 
         async function processBraille() {
             try {
-                const response = await fetch(`${API_BASE}/api/braille/process`, {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'}
-                });
-                const data = await response.json();
+                const data = await apiPost('/api/braille/process');
                 maybeSpeakFallback(data, false);
                 if (data.char && data.char !== '?') {
                     insertText(data.char);
@@ -1128,12 +1128,7 @@
 
         async function clearBraille(speechMsg) {
             try {
-                const response = await fetch(`${API_BASE}/api/braille/clear`, {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify(speechMsg ? {speech: speechMsg} : {})
-                });
-                const data = await response.json();
+                const data = await apiPost('/api/braille/clear', speechMsg ? {speech: speechMsg} : {});
                 maybeSpeakFallback(data, false);
                 updateBrailleCell([]);
             } catch (error) {
@@ -1143,11 +1138,7 @@
 
         async function toggleMode() {
             try {
-                const response = await fetch(`${API_BASE}/api/mode/toggle`, {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'}
-                });
-                const data = await response.json();
+                const data = await apiPost('/api/mode/toggle');
                 maybeSpeakFallback(data, true);
                 updateModeUI(data.mode);
             } catch (error) {
@@ -1157,11 +1148,7 @@
 
         async function repeatQuestion() {
             try {
-                const response = await fetch(`${API_BASE}/api/question/repeat`, {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'}
-                });
-                const data = await response.json();
+                const data = await apiPost('/api/question/repeat');
                 maybeSpeakFallback(data, true);
             } catch (error) {
                 console.error('Error repeating question:', error);
@@ -1171,12 +1158,7 @@
         async function readAnswer() {
             const answer = document.getElementById('answerInput').value;
             try {
-                const response = await fetch(`${API_BASE}/api/answer/read`, {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({answer})
-                });
-                const data = await response.json();
+                const data = await apiPost('/api/answer/read', {answer});
                 maybeSpeakFallback(data, true);
             } catch (error) {
                 console.error('Error reading answer:', error);
@@ -1187,12 +1169,7 @@
             if (examCompleted) return;
             const answer = document.getElementById('answerInput').value;
             try {
-                const response = await fetch(`${API_BASE}/api/question/next`, {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({answer})
-                });
-                const data = await response.json();
+                const data = await apiPost('/api/question/next', {answer});
                 maybeSpeakFallback(data, true);
 
                 if (data.status === 'next' || data.status === 'review') {
@@ -1208,11 +1185,7 @@
         async function previousQuestion() {
             if (examCompleted) return;
             try {
-                const response = await fetch(`${API_BASE}/api/question/previous`, {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'}
-                });
-                const data = await response.json();
+                const data = await apiPost('/api/question/previous');
                 maybeSpeakFallback(data, true);
 
                 if (data.status === 'previous') {
@@ -1227,12 +1200,7 @@
             if (examCompleted) return;
             const answer = document.getElementById('answerInput').value;
             try {
-                const response = await fetch(`${API_BASE}/api/exam/finish`, {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({answer})
-                });
-                const data = await response.json();
+                const data = await apiPost('/api/exam/finish', {answer});
                 maybeSpeakFallback(data, true);
                 if (data.status === 'completed') {
                     showResults(data);
@@ -1291,12 +1259,7 @@
 
         async function speakText(text, interrupt = false) {
             try {
-                const response = await fetch(`${API_BASE}/api/speak`, {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({text, interrupt})
-                });
-                const data = await response.json();
+                const data = await apiPost('/api/speak', {text, interrupt});
                 maybeSpeakFallback(data, interrupt);
             } catch (error) {
                 console.error('Error speaking:', error);

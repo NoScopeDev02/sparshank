@@ -13,7 +13,7 @@
 # 3. API Communication - Sends requests to backend endpoints
 # 4. User Interaction - Mode switching, navigation between questions
 
-from flask import Flask, render_template, request, jsonify
+from flask import Flask, render_template, request, jsonify, session
 from flask_cors import CORS
 import threading
 import queue
@@ -32,8 +32,14 @@ try:
 except ImportError:
     pyttsx3 = None
 
-app = Flask(__name__)
-CORS(app)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+IS_SERVERLESS = bool(os.environ.get('VERCEL') or os.environ.get('AWS_LAMBDA_FUNCTION_NAME'))
+
+app = Flask(__name__, template_folder=os.path.join(BASE_DIR, 'templates'))
+app.secret_key = os.environ.get('SECRET_KEY', 'sparshank-accessible-braille-exam-secret-key')
+app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+app.config['SESSION_COOKIE_HTTPONLY'] = True
+CORS(app, supports_credentials=True)
 
 PUNCTUATION_NAMES = {
     ',': 'comma',
@@ -48,14 +54,17 @@ SVSFIsNotXML = 16
 
 # --- ROBUST AUDIO ENGINE ---
 class SpeechEngine:
-    def __init__(self):
+    def __init__(self, enabled=True):
         self.msg_queue = queue.Queue()
-        self.is_running = True
+        self.is_running = enabled
         self.available = False
         self._lock = threading.Lock()
         self._generation = 0
         self._ready_event = threading.Event()
         self._init_error_logged = False
+        if not enabled:
+            self._ready_event.set()
+            return
         self.worker_thread = threading.Thread(target=self._worker, daemon=True)
         self.worker_thread.start()
         self._ready_event.wait(timeout=2.0)
@@ -166,7 +175,7 @@ class SpeechEngine:
                     pass
 
     def speak(self, text, interrupt=False):
-        if not text:
+        if not text or not self.is_running:
             return
         with self._lock:
             if interrupt:
@@ -177,7 +186,7 @@ class SpeechEngine:
                     self.msg_queue.unfinished_tasks = max(0, self.msg_queue.unfinished_tasks - drained)
             self.msg_queue.put((self._generation, str(text)))
 
-audio = SpeechEngine()
+audio = SpeechEngine(enabled=not IS_SERVERLESS)
 
 # --- BRAILLE CONFIGURATION ---
 BRAILLE_MAP = {
@@ -203,8 +212,8 @@ CORRECT_ANSWERS = ["10", "delhi", "8", "2026", "blue"]
 def new_exam_state():
     return {
         'current_question': 0,
-        'answers': {},
-        'braille_buffer': set(),
+        'answers': [''] * len(QUESTIONS),
+        'braille_buffer': [],
         'input_mode': 'BRAILLE',
         'review_mode': False,
         'unanswered_questions': [],
@@ -212,11 +221,19 @@ def new_exam_state():
         'completed': False
     }
 
-def get_answered_indices():
-    return [i for i in range(len(QUESTIONS)) if exam_state['answers'].get(i, '').strip()]
+def get_exam_state():
+    state = session.get('exam_state')
+    if not isinstance(state, dict) or 'answers' not in state or len(state['answers']) != len(QUESTIONS):
+        state = new_exam_state()
+        session['exam_state'] = state
+    return state
 
-# Session state
-exam_state = new_exam_state()
+def save_exam_state(state):
+    session['exam_state'] = state
+    session.modified = True
+
+def get_answered_indices(state):
+    return [i for i, ans in enumerate(state['answers']) if str(ans).strip()]
 
 @app.route('/')
 def index():
@@ -224,8 +241,8 @@ def index():
 
 @app.route('/api/init', methods=['POST'])
 def init_exam():
-    global exam_state
-    exam_state = new_exam_state()
+    state = new_exam_state()
+    save_exam_state(state)
     speech = f"Welcome to Sparshank Accessible Exam System. {QUESTIONS[0]}"
     audio.speak(speech, interrupt=True)
     return jsonify({
@@ -253,26 +270,28 @@ def speak_text():
 
 @app.route('/api/braille/add_dot', methods=['POST'])
 def add_braille_dot():
+    state = get_exam_state()
     data = request.get_json(silent=True) or {}
     dot = data.get('dot')
     
-    print(f"📍 Add dot request: dot={dot}, mode={exam_state['input_mode']}")
+    print(f"📍 Add dot request: dot={dot}, mode={state['input_mode']}")
     
-    if exam_state['input_mode'] != 'BRAILLE':
+    if state['input_mode'] != 'BRAILLE':
         print(f"⚠️ Rejected: Not in BRAILLE mode")
         return jsonify({'status': 'numeric_mode'})
 
     if not isinstance(dot, int) or isinstance(dot, bool) or not (1 <= dot <= 6):
-        return jsonify({'status': 'invalid_dot', 'dots': sorted(list(exam_state['braille_buffer']))}), 400
+        return jsonify({'status': 'invalid_dot', 'dots': sorted(state['braille_buffer'])}), 400
     
-    if dot not in exam_state['braille_buffer']:
-        exam_state['braille_buffer'].add(dot)
-        print(f"✅ Dot {dot} added. Buffer now: {sorted(list(exam_state['braille_buffer']))}")
+    if dot not in state['braille_buffer']:
+        state['braille_buffer'].append(dot)
+        state['braille_buffer'].sort()
+        save_exam_state(state)
+        print(f"✅ Dot {dot} added. Buffer now: {state['braille_buffer']}")
     else:
         print(f"⚠️ Dot {dot} already in buffer")
-    
 
-    sorted_dots = sorted(list(exam_state['braille_buffer']))
+    sorted_dots = sorted(state['braille_buffer'])
     preview_char = BRAILLE_MAP.get(tuple(sorted_dots), '')
 
     return jsonify({
@@ -293,14 +312,15 @@ def process_braille():
     
     This conversion ONLY happens in Python, never in JS!
     """
-    print(f"🔄 Process Braille request. Buffer: {exam_state['braille_buffer']}")
+    state = get_exam_state()
+    print(f"🔄 Process Braille request. Buffer: {state['braille_buffer']}")
     
-    if not exam_state['braille_buffer']:
+    if not state['braille_buffer']:
         print(f"⚠️ Buffer is empty, cannot process")
         return jsonify({'char': '', 'status': 'empty', 'speech': '', 'tts_backend': audio.available})
     
     # Sort dots and create tuple for lookup
-    sorted_dots = tuple(sorted(list(exam_state['braille_buffer'])))
+    sorted_dots = tuple(sorted(state['braille_buffer']))
     print(f"🔍 Looking up pattern: {sorted_dots}")
     
     # BRAILLE PATTERN RECOGNITION - Python does this!
@@ -316,7 +336,8 @@ def process_braille():
         audio.speak(spoken_char, interrupt=False)
     
     # Clear buffer for next character
-    exam_state['braille_buffer'].clear()
+    state['braille_buffer'] = []
+    save_exam_state(state)
     print(f"🧹 Buffer cleared")
     
     return jsonify({
@@ -328,9 +349,11 @@ def process_braille():
 
 @app.route('/api/braille/clear', methods=['POST'])
 def clear_braille():
+    state = get_exam_state()
     data = request.get_json(silent=True) or {}
-    had_dots = len(exam_state['braille_buffer']) > 0
-    exam_state['braille_buffer'].clear()
+    had_dots = len(state['braille_buffer']) > 0
+    state['braille_buffer'] = []
+    save_exam_state(state)
     speech = data.get('speech') or ("Braille cleared" if had_dots else "Delete")
     audio.speak(speech, interrupt=False)
     return jsonify({
@@ -341,15 +364,17 @@ def clear_braille():
 
 @app.route('/api/mode/toggle', methods=['POST'])
 def toggle_mode():
-    exam_state['braille_buffer'].clear()
-    if exam_state['input_mode'] == 'BRAILLE':
-        exam_state['input_mode'] = 'NUMERIC'
+    state = get_exam_state()
+    state['braille_buffer'] = []
+    if state['input_mode'] == 'BRAILLE':
+        state['input_mode'] = 'NUMERIC'
         speech = "Switched to Number Mode"
         mode = 'NUMERIC'
     else:
-        exam_state['input_mode'] = 'BRAILLE'
+        state['input_mode'] = 'BRAILLE'
         speech = "Switched to Braille Mode"
         mode = 'BRAILLE'
+    save_exam_state(state)
     audio.speak(speech, interrupt=True)
     return jsonify({
         'mode': mode,
@@ -359,7 +384,8 @@ def toggle_mode():
 
 @app.route('/api/question/repeat', methods=['POST'])
 def repeat_question():
-    q_idx = exam_state['current_question']
+    state = get_exam_state()
+    q_idx = state['current_question']
     speech = ""
     if 0 <= q_idx < len(QUESTIONS):
         speech = QUESTIONS[q_idx]
@@ -380,16 +406,18 @@ def next_question():
     3. Moves to next question OR calculates final score
     4. Evaluates answers against correct answers
     """
-    if exam_state['completed']:
-        return finish_exam()
+    state = get_exam_state()
+    if state['completed']:
+        return finish_exam(state)
 
     data = request.get_json(silent=True) or {}
     answer = str(data.get('answer', '')).strip()
-    curr = exam_state['current_question']
+    curr = state['current_question']
     
     # Save answer in Python's session state (even if blank)
-    exam_state['answers'][curr] = answer
-    exam_state['braille_buffer'].clear()
+    if 0 <= curr < len(QUESTIONS):
+        state['answers'][curr] = answer
+    state['braille_buffer'] = []
     
     # Audio feedback - Python speaks
     if answer:
@@ -397,11 +425,12 @@ def next_question():
     else:
         msg = "Question skipped. "
 
-    if exam_state['review_mode']:
-        exam_state['review_index'] += 1
-        if exam_state['review_index'] < len(exam_state['unanswered_questions']):
-            next_q = exam_state['unanswered_questions'][exam_state['review_index']]
-            exam_state['current_question'] = next_q
+    if state['review_mode']:
+        state['review_index'] += 1
+        if state['review_index'] < len(state['unanswered_questions']):
+            next_q = state['unanswered_questions'][state['review_index']]
+            state['current_question'] = next_q
+            save_exam_state(state)
             speech = f"{msg}Next unanswered question. {QUESTIONS[next_q]}"
             audio.speak(speech, interrupt=True)
             return jsonify({
@@ -409,31 +438,32 @@ def next_question():
                 'question_num': next_q,
                 'status': 'next',
                 'review_mode': True,
-                'existing_answer': exam_state['answers'].get(next_q, ''),
-                'answered_list': get_answered_indices(),
+                'existing_answer': state['answers'][next_q],
+                'answered_list': get_answered_indices(state),
                 'speech': speech,
                 'tts_backend': audio.available
             })
         else:
-            return finish_exam(msg)
+            return finish_exam(state, msg)
     
     # Normal mode: move to next question
-    exam_state['current_question'] += 1
+    state['current_question'] += 1
     
     # Check if we've gone through all questions
-    if exam_state['current_question'] >= len(QUESTIONS):
+    if state['current_question'] >= len(QUESTIONS):
         # Find unanswered questions
         unanswered = [
-            i for i in range(len(QUESTIONS))
-            if not exam_state['answers'].get(i, '').strip()
+            i for i, ans in enumerate(state['answers'])
+            if not str(ans).strip()
         ]
         
         if unanswered:
             # Start review mode
-            exam_state['review_mode'] = True
-            exam_state['unanswered_questions'] = unanswered
-            exam_state['review_index'] = 0
-            exam_state['current_question'] = unanswered[0]
+            state['review_mode'] = True
+            state['unanswered_questions'] = unanswered
+            state['review_index'] = 0
+            state['current_question'] = unanswered[0]
+            save_exam_state(state)
             
             speech = (
                 f"{msg}You have {len(unanswered)} unanswered questions. "
@@ -448,17 +478,18 @@ def next_question():
                 'review_mode': True,
                 'unanswered_count': len(unanswered),
                 'unanswered_list': unanswered,
-                'existing_answer': exam_state['answers'].get(unanswered[0], ''),
-                'answered_list': get_answered_indices(),
+                'existing_answer': state['answers'][unanswered[0]],
+                'answered_list': get_answered_indices(state),
                 'speech': speech,
                 'tts_backend': audio.available
             })
         else:
             # All questions answered - finish exam
-            return finish_exam(msg)
+            return finish_exam(state, msg)
     
     # Continue to next question
-    next_q = exam_state['current_question']
+    next_q = state['current_question']
+    save_exam_state(state)
     speech = f"{msg}{QUESTIONS[next_q]}"
     audio.speak(speech, interrupt=True)
     
@@ -467,8 +498,8 @@ def next_question():
         'question_num': next_q,
         'status': 'next',
         'review_mode': False,
-        'existing_answer': exam_state['answers'].get(next_q, ''),
-        'answered_list': get_answered_indices(),
+        'existing_answer': state['answers'][next_q],
+        'answered_list': get_answered_indices(state),
         'speech': speech,
         'tts_backend': audio.available
     })
@@ -476,17 +507,19 @@ def next_question():
 @app.route('/api/question/previous', methods=['POST'])
 def previous_question():
     """Go back to previous question"""
-    if exam_state['completed']:
-        return finish_exam()
+    state = get_exam_state()
+    if state['completed']:
+        return finish_exam(state)
 
-    exam_state['braille_buffer'].clear()
+    state['braille_buffer'] = []
 
-    if exam_state['review_mode']:
-        if exam_state['review_index'] > 0:
-            exam_state['review_index'] -= 1
-            q_idx = exam_state['unanswered_questions'][exam_state['review_index']]
-            exam_state['current_question'] = q_idx
-            existing_answer = exam_state['answers'].get(q_idx, '')
+    if state['review_mode']:
+        if state['review_index'] > 0:
+            state['review_index'] -= 1
+            q_idx = state['unanswered_questions'][state['review_index']]
+            state['current_question'] = q_idx
+            save_exam_state(state)
+            existing_answer = state['answers'][q_idx]
             speech = f"Previous question. {QUESTIONS[q_idx]}"
             if existing_answer:
                 speech += f" Your saved answer is: {existing_answer}."
@@ -497,11 +530,12 @@ def previous_question():
                 'status': 'previous',
                 'review_mode': True,
                 'existing_answer': existing_answer,
-                'answered_list': get_answered_indices(),
+                'answered_list': get_answered_indices(state),
                 'speech': speech,
                 'tts_backend': audio.available
             })
         else:
+            save_exam_state(state)
             speech = "Already at first review question."
             audio.speak(speech, interrupt=True)
             return jsonify({
@@ -510,10 +544,11 @@ def previous_question():
                 'tts_backend': audio.available
             })
 
-    if exam_state['current_question'] > 0:
-        exam_state['current_question'] -= 1
-        q_idx = exam_state['current_question']
-        existing_answer = exam_state['answers'].get(q_idx, '')
+    if state['current_question'] > 0:
+        state['current_question'] -= 1
+        q_idx = state['current_question']
+        save_exam_state(state)
+        existing_answer = state['answers'][q_idx]
         speech = f"Previous question. {QUESTIONS[q_idx]}"
         if existing_answer:
             speech += f" Your saved answer is: {existing_answer}."
@@ -525,11 +560,12 @@ def previous_question():
             'status': 'previous',
             'review_mode': False,
             'existing_answer': existing_answer,
-            'answered_list': get_answered_indices(),
+            'answered_list': get_answered_indices(state),
             'speech': speech,
             'tts_backend': audio.available
         })
     else:
+        save_exam_state(state)
         speech = "Already at first question."
         audio.speak(speech, interrupt=True)
         return jsonify({
@@ -541,16 +577,18 @@ def previous_question():
 @app.route('/api/question/goto', methods=['POST'])
 def goto_question():
     """Jump to specific question number"""
-    if exam_state['completed']:
-        return finish_exam()
+    state = get_exam_state()
+    if state['completed']:
+        return finish_exam(state)
 
     data = request.get_json(silent=True) or {}
     q_num = data.get('question_num', 0)
     
     if isinstance(q_num, int) and not isinstance(q_num, bool) and 0 <= q_num < len(QUESTIONS):
-        exam_state['braille_buffer'].clear()
-        exam_state['current_question'] = q_num
-        existing_answer = exam_state['answers'].get(q_num, '')
+        state['braille_buffer'] = []
+        state['current_question'] = q_num
+        save_exam_state(state)
+        existing_answer = state['answers'][q_num]
         speech = QUESTIONS[q_num]
         audio.speak(speech, interrupt=True)
         
@@ -558,8 +596,9 @@ def goto_question():
             'question': QUESTIONS[q_num],
             'question_num': q_num,
             'status': 'goto',
-            'review_mode': exam_state['review_mode'],
+            'review_mode': state['review_mode'],
             'existing_answer': existing_answer,
+            'answered_list': get_answered_indices(state),
             'speech': speech,
             'tts_backend': audio.available
         })
@@ -569,24 +608,30 @@ def goto_question():
 @app.route('/api/exam/finish', methods=['POST'])
 def submit_exam():
     """Save current answer and finish exam (e.g. when timer expires)"""
-    if not exam_state['completed']:
+    state = get_exam_state()
+    if not state['completed']:
         data = request.get_json(silent=True) or {}
         if 'answer' in data:
-            exam_state['answers'][exam_state['current_question']] = str(data.get('answer', '')).strip()
-        exam_state['braille_buffer'].clear()
-        return finish_exam("Time is up. ")
-    return finish_exam()
+            curr = state['current_question']
+            if 0 <= curr < len(QUESTIONS):
+                state['answers'][curr] = str(data.get('answer', '')).strip()
+        state['braille_buffer'] = []
+        return finish_exam(state, "Time is up. ")
+    return finish_exam(state)
 
-def finish_exam(prefix_msg=""):
+def finish_exam(state, prefix_msg=""):
     """Calculate score and finish exam"""
-    exam_state['completed'] = True
-    exam_state['braille_buffer'].clear()
+    state['completed'] = True
+    state['braille_buffer'] = []
+    save_exam_state(state)
 
     # SCORING ALGORITHM - Python calculates the grade!
     score = 0
     results = []
+    answers_map = {}
     for i, question in enumerate(QUESTIONS):
-        ans = exam_state['answers'].get(i, '').strip()
+        ans = str(state['answers'][i]).strip()
+        answers_map[str(i)] = ans
         expected = CORRECT_ANSWERS[i].lower() if i < len(CORRECT_ANSWERS) else ''
         is_correct = bool(expected and re.search(r'\b' + re.escape(expected) + r'\b', ans.lower()))
         if is_correct:
@@ -608,7 +653,7 @@ def finish_exam(prefix_msg=""):
         'score': score,
         'total': total,
         'grade': grade,
-        'answers': exam_state['answers'],
+        'answers': answers_map,
         'results': results,
         'speech': speech,
         'tts_backend': audio.available

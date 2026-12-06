@@ -58,9 +58,12 @@
 
 ```text
 Braille Keyboard/
-├── backend.py           # Flask server, Braille decoder, SpeechEngine (SAPI5/pyttsx3), exam state & scoring
+├── api/
+│   └── index.py         # Vercel serverless WSGI entrypoint exporting Flask `app`
+├── backend.py           # Flask server, Braille decoder, SpeechEngine, signed session exam state & scoring
 ├── templates/
 │   └── index.html       # Minimalist accessible UI, global keyboard handler, Braille cell visualizer, Web Speech fallback
+├── vercel.json          # Vercel routing & template bundle configuration
 ├── requirements.txt     # Python dependencies
 ├── .gitignore
 └── README.md
@@ -115,7 +118,22 @@ Navigate to:
 http://127.0.0.1:5000
 ```
 
-> **Note for cloud/Linux deployment:** `backend.py` automatically reads the `PORT` environment variable and binds to `0.0.0.0` when `PORT` is set. You can run it with `gunicorn backend:app` on Linux hosts; audio prompts will automatically route through the browser's `window.speechSynthesis` API.
+> **Stateless & Multi-User Ready:** Exam state (`braille_buffer`, `current_question`, `answers`, `input_mode`, `review_mode`) is stored in signed Flask session cookies (`SECRET_KEY`), so multiple users can run exams simultaneously and serverless deployments never lose progress between requests.
+
+---
+
+## Deploy to Vercel
+
+Sparshank includes [vercel.json](vercel.json) and [api/index.py](api/index.py) for zero-config Vercel deployment:
+
+1. Push this repository to GitHub.
+2. Import the repository in [vercel.com/new](https://vercel.com/new).
+3. *(Optional)* Add an environment variable `SECRET_KEY` (any random string) under **Project Settings → Environment Variables**.
+4. Click **Deploy**.
+
+On Vercel (serverless Linux), `backend.py` automatically skips the desktop `SpeechEngine` thread and routes all voice prompts to the visitor's browser via `window.speechSynthesis`.
+
+*(For Render or other traditional Python hosts, you can also run `gunicorn backend:app`.)*
 
 ---
 
